@@ -1,5 +1,6 @@
 use chrono::Utc;
 use duckdb::{params, Connection};
+use mu_observable_ipc::{DeterministicSecretRedactor, SecretRedactor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -99,10 +100,18 @@ fn replace_word_boundary(haystack: &str, needle: &str, replacement: &str) -> Str
     out
 }
 
-/// Scrubs internal lab hostnames, internal domains, RFC1918 private LAN IPs, and host
-/// filesystem paths from public read-only strings.
+/// Unconditionally scrubs PEM private keys, Bearer tokens, GitHub PATs, AWS keys, and
+/// key-value secrets regardless of `reg:unredacted.read` / `system:unredacted.read`.
+#[must_use]
+pub fn scrub_secrets(input: &str) -> String {
+    DeterministicSecretRedactor::new().redact(input)
+}
+
+/// Scrubs internal lab hostnames, internal domains, RFC1918 private LAN IPs, host
+/// filesystem paths, and secrets from public read-only strings.
 pub fn sanitize_public_text(input: &str) -> String {
-    let mut s = input.to_string();
+    let secret_scrubbed = scrub_secrets(input);
+    let mut s = secret_scrubbed;
     let mappings_opt = crate::config::env_var_first(&[
         "MU_REGISTRY_NODE_MAP",
         "MUREGISTRY_NODE_MAP",
@@ -177,6 +186,18 @@ pub fn sanitize_public_text(input: &str) -> String {
     }
 
     final_out
+}
+
+/// Scrubs secrets unconditionally, and redacts sensitive host/workspace paths, internal
+/// hostnames, and RFC1918 LAN IPs unless `unredacted` (`reg:unredacted.read` /
+/// `system:unredacted.read`) is true.
+#[must_use]
+pub fn sanitize_registry_text(input: &str, unredacted: bool) -> String {
+    if unredacted {
+        scrub_secrets(input)
+    } else {
+        sanitize_public_text(input)
+    }
 }
 
 /// Scrubs a node identifier to its public alias (`node-a`, `node-b`, `worker-riscv64`).
@@ -419,7 +440,9 @@ impl DuckDbCatalog {
         self.event_tx.subscribe()
     }
 
-    pub fn emit_event(&self, event: RegistrySseEvent) {
+    pub fn emit_event(&self, mut event: RegistrySseEvent) {
+        event.subject = scrub_secrets(&event.subject);
+        event.version_or_status = scrub_secrets(&event.version_or_status);
         let _ = self.event_tx.send(event);
     }
 
@@ -634,8 +657,8 @@ impl DuckDbCatalog {
         self.emit_event(RegistrySseEvent {
             event_type: "package.published".to_string(),
             ecosystem: "cargo".to_string(),
-            subject: sanitize_public_text(name),
-            version_or_status: sanitize_public_text(vers),
+            subject: name.to_string(),
+            version_or_status: vers.to_string(),
             digest: Some(cksum.to_string()),
             trace_id: None,
             timestamp_ms: now,
@@ -707,8 +730,8 @@ impl DuckDbCatalog {
         self.emit_event(RegistrySseEvent {
             event_type: "package.published".to_string(),
             ecosystem: eco,
-            subject: sanitize_public_text(name),
-            version_or_status: sanitize_public_text(vers),
+            subject: name.to_string(),
+            version_or_status: vers.to_string(),
             digest: Some(cksum.to_string()),
             trace_id: None,
             timestamp_ms: now,
@@ -743,8 +766,8 @@ impl DuckDbCatalog {
                 "package.unyanked".to_string()
             },
             ecosystem: "cargo".to_string(),
-            subject: sanitize_public_text(name),
-            version_or_status: sanitize_public_text(vers),
+            subject: name.to_string(),
+            version_or_status: vers.to_string(),
             digest: None,
             trace_id: None,
             timestamp_ms: Utc::now().timestamp_millis(),
@@ -824,6 +847,16 @@ impl DuckDbCatalog {
         &self,
         ecosystem_filter: Option<&str>,
     ) -> Result<Vec<PublicPackageSummary>, CatalogError> {
+        self.list_public_packages_with_redaction(ecosystem_filter, false)
+    }
+
+    /// Aggregates published package metadata across supported registry backends while scrubbing
+    /// secrets unconditionally and preserving host/workspace paths only when `unredacted` is true.
+    pub fn list_public_packages_with_redaction(
+        &self,
+        ecosystem_filter: Option<&str>,
+        unredacted: bool,
+    ) -> Result<Vec<PublicPackageSummary>, CatalogError> {
         let normalized_filter = match ecosystem_filter.map(|s| s.trim().to_ascii_lowercase()) {
             None => None,
             Some(ref s) if s.is_empty() || s == "all" => None,
@@ -894,16 +927,16 @@ impl DuckDbCatalog {
 
                     results.push(PublicPackageSummary {
                         ecosystem: "cargo".to_string(),
-                        name: sanitize_public_text(&name),
-                        latest_version: sanitize_public_text(&latest_vers),
+                        name: sanitize_registry_text(&name, unredacted),
+                        latest_version: sanitize_registry_text(&latest_vers, unredacted),
                         versions_count: vers_list.len() as u32,
                         dependency_count: dep_count as u32,
                         sha256: latest_cksum,
                         published_at: latest_pub_at,
                         yanked: latest_yanked,
                         tainted: any_tainted,
-                        description: desc.map(|d| sanitize_public_text(&d)),
-                        repository: repo.map(|r| sanitize_public_text(&r)),
+                        description: desc.map(|d| sanitize_registry_text(&d, unredacted)),
+                        repository: repo.map(|r| sanitize_registry_text(&r, unredacted)),
                     });
                 }
             }
@@ -958,16 +991,16 @@ impl DuckDbCatalog {
                             .any(|(_, cksum, _, _, _, _, _)| tainted_set.contains(cksum));
                         results.push(PublicPackageSummary {
                             ecosystem: eco.to_string(),
-                            name: sanitize_public_text(&pkg_name),
-                            latest_version: sanitize_public_text(&latest_vers),
+                            name: sanitize_registry_text(&pkg_name, unredacted),
+                            latest_version: sanitize_registry_text(&latest_vers, unredacted),
                             versions_count: vers_list.len() as u32,
                             dependency_count: deps_cnt.max(0) as u32,
                             sha256: latest_cksum,
                             published_at: latest_pub_at,
                             yanked: latest_yanked,
                             tainted: any_tainted,
-                            description: desc.map(|d| sanitize_public_text(&d)),
-                            repository: repo.map(|r| sanitize_public_text(&r)),
+                            description: desc.map(|d| sanitize_registry_text(&d, unredacted)),
+                            repository: repo.map(|r| sanitize_registry_text(&r, unredacted)),
                         });
                     }
                 }
@@ -990,7 +1023,18 @@ impl DuckDbCatalog {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<PublicPackageSummary>, CatalogError> {
-        let all_cargo = self.list_public_packages(Some("cargo"))?;
+        self.list_crates_paginated_with_redaction(limit, offset, false)
+    }
+
+    /// Returns a deterministically ordered paginated slice of Cargo crates with optional
+    /// unredacted paths (`reg:unredacted.read`) and unconditional secret scrubbing.
+    pub fn list_crates_paginated_with_redaction(
+        &self,
+        limit: usize,
+        offset: usize,
+        unredacted: bool,
+    ) -> Result<Vec<PublicPackageSummary>, CatalogError> {
+        let all_cargo = self.list_public_packages_with_redaction(Some("cargo"), unredacted)?;
         let capped_limit = limit.clamp(1, 500);
         Ok(all_cargo
             .into_iter()
@@ -1001,6 +1045,16 @@ impl DuckDbCatalog {
 
     /// Returns full version history and dependency graph for a specific crate.
     pub fn get_crate_detail(&self, name: &str) -> Result<Option<PublicCrateDetail>, CatalogError> {
+        self.get_crate_detail_with_redaction(name, false)
+    }
+
+    /// Returns full version history and dependency graph for a specific crate while scrubbing
+    /// secrets unconditionally and preserving host/workspace paths only when `unredacted` is true.
+    pub fn get_crate_detail_with_redaction(
+        &self,
+        name: &str,
+        unredacted: bool,
+    ) -> Result<Option<PublicCrateDetail>, CatalogError> {
         let Some(crate_rec) = self.get_crate(name)? else {
             return Ok(None);
         };
@@ -1008,10 +1062,14 @@ impl DuckDbCatalog {
         if versions.is_empty() {
             return Ok(Some(PublicCrateDetail {
                 ecosystem: "cargo".to_string(),
-                name: sanitize_public_text(&crate_rec.name),
+                name: sanitize_registry_text(&crate_rec.name, unredacted),
                 created_at: crate_rec.created_at,
-                description: crate_rec.description.map(|d| sanitize_public_text(&d)),
-                repository: crate_rec.repository.map(|r| sanitize_public_text(&r)),
+                description: crate_rec
+                    .description
+                    .map(|d| sanitize_registry_text(&d, unredacted)),
+                repository: crate_rec
+                    .repository
+                    .map(|r| sanitize_registry_text(&r, unredacted)),
                 latest_version: None,
                 versions_count: 0,
                 versions: Vec::new(),
@@ -1025,13 +1083,16 @@ impl DuckDbCatalog {
             let features: serde_json::Value =
                 serde_json::from_str(&v.features_json).unwrap_or_else(|_| serde_json::json!({}));
             detailed_versions.push(PublicCrateVersionDetail {
-                vers: sanitize_public_text(&v.vers),
+                vers: sanitize_registry_text(&v.vers, unredacted),
                 cksum: v.cksum.clone(),
                 yanked: v.yanked,
                 tainted,
                 published_at: v.published_at,
                 features,
-                links: v.links.as_ref().map(|l| sanitize_public_text(l)),
+                links: v
+                    .links
+                    .as_ref()
+                    .map(|l| sanitize_registry_text(l, unredacted)),
                 dependencies: deps,
             });
         }
@@ -1040,10 +1101,14 @@ impl DuckDbCatalog {
 
         Ok(Some(PublicCrateDetail {
             ecosystem: "cargo".to_string(),
-            name: sanitize_public_text(&crate_rec.name),
+            name: sanitize_registry_text(&crate_rec.name, unredacted),
             created_at: crate_rec.created_at,
-            description: crate_rec.description.map(|d| sanitize_public_text(&d)),
-            repository: crate_rec.repository.map(|r| sanitize_public_text(&r)),
+            description: crate_rec
+                .description
+                .map(|d| sanitize_registry_text(&d, unredacted)),
+            repository: crate_rec
+                .repository
+                .map(|r| sanitize_registry_text(&r, unredacted)),
             latest_version,
             versions_count: detailed_versions.len() as u32,
             versions: detailed_versions,
@@ -1079,8 +1144,8 @@ impl DuckDbCatalog {
         self.emit_event(RegistrySseEvent {
             event_type: "canary.bundle.created".to_string(),
             ecosystem: "canary".to_string(),
-            subject: sanitize_public_text(&bundle.service_name),
-            version_or_status: sanitize_public_text(&bundle.status),
+            subject: bundle.service_name.clone(),
+            version_or_status: bundle.status.clone(),
             digest: Some(bundle.binary_digest.clone()),
             trace_id: validated_trace,
             timestamp_ms: bundle.created_at,
@@ -1183,12 +1248,19 @@ impl DuckDbCatalog {
     }
 
     pub fn list_sanitized_canary_bundles(&self) -> Result<Vec<CanaryBundleRecord>, CatalogError> {
+        self.list_canary_bundles_with_redaction(false)
+    }
+
+    pub fn list_canary_bundles_with_redaction(
+        &self,
+        unredacted: bool,
+    ) -> Result<Vec<CanaryBundleRecord>, CatalogError> {
         let bundles = self.list_canary_bundles()?;
         Ok(bundles
             .into_iter()
             .map(|mut b| {
-                b.service_name = sanitize_public_text(&b.service_name);
-                b.status = sanitize_public_text(&b.status);
+                b.service_name = sanitize_registry_text(&b.service_name, unredacted);
+                b.status = sanitize_registry_text(&b.status, unredacted);
                 b
             })
             .collect())
@@ -1235,7 +1307,7 @@ impl DuckDbCatalog {
             event_type: "canary.bundle.status".to_string(),
             ecosystem: "canary".to_string(),
             subject: binary_digest.to_string(),
-            version_or_status: sanitize_public_text(status),
+            version_or_status: status.to_string(),
             digest: Some(binary_digest.to_string()),
             trace_id: None,
             timestamp_ms: now,
@@ -1299,7 +1371,7 @@ impl DuckDbCatalog {
         self.emit_event(RegistrySseEvent {
             event_type: "canary.digest.tainted".to_string(),
             ecosystem: "canary".to_string(),
-            subject: sanitize_public_text(service_name),
+            subject: service_name.to_string(),
             version_or_status: "tainted".to_string(),
             digest: Some(digest.to_string()),
             trace_id: validated_trace,
@@ -1375,15 +1447,24 @@ impl DuckDbCatalog {
     }
 
     /// Returns all taint records with internal hostnames, private domains, RFC1918 LAN
-    /// IPs, and host filesystem paths scrubbed to public placeholders.
+    /// IPs, host filesystem paths, and secrets scrubbed to public placeholders.
     pub fn list_sanitized_tainted_digests(&self) -> Result<Vec<TaintedDigestRecord>, CatalogError> {
+        self.list_tainted_digests_with_redaction(false)
+    }
+
+    /// Returns all taint records scrubbing secrets unconditionally and preserving host/workspace
+    /// paths and node identifiers only when `unredacted` (`reg:unredacted.read`) is true.
+    pub fn list_tainted_digests_with_redaction(
+        &self,
+        unredacted: bool,
+    ) -> Result<Vec<TaintedDigestRecord>, CatalogError> {
         let records = self.list_tainted_digests()?;
         Ok(records
             .into_iter()
             .map(|mut rec| {
-                rec.service_name = sanitize_public_text(&rec.service_name);
-                rec.node_id = sanitize_node_alias(&rec.node_id);
-                rec.reason = sanitize_public_text(&rec.reason);
+                rec.service_name = sanitize_registry_text(&rec.service_name, unredacted);
+                rec.node_id = sanitize_registry_text(&rec.node_id, unredacted);
+                rec.reason = sanitize_registry_text(&rec.reason, unredacted);
                 rec
             })
             .collect())

@@ -71,6 +71,12 @@ impl MuObserveRegistrySink {
         }
     }
 
+    /// Creates a disabled sink that never connects to a live collector (`collector_addr = None`).
+    #[must_use]
+    pub fn disabled(node_id: impl Into<String>) -> Self {
+        Self::new(None, node_id)
+    }
+
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_env_with(|k| std::env::var(k).ok())
@@ -300,6 +306,71 @@ pub fn classify_registry_operation(method: &str, path: &str) -> (String, Option<
 
 static REQUEST_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Non-secret authentication outcome metadata attached to request telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryAuthInfo {
+    pub mechanism: String,
+    pub principal: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// Request extension allowing `AuthContext` extraction to record non-secret security
+/// metadata for the enclosing telemetry span and audit log.
+#[derive(Clone, Default)]
+pub(crate) struct TelemetryAuthRecorder(Arc<std::sync::Mutex<Option<TelemetryAuthInfo>>>);
+
+impl TelemetryAuthRecorder {
+    pub(crate) fn record(&self, info: TelemetryAuthInfo) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(info);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<TelemetryAuthInfo> {
+        self.0.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// Maps an HTTP status code to its OpenTelemetry span `(status_code, status_message)`.
+///
+/// Only `5xx` server failures (`status_u16 >= 500`) mark OTel span status as `"ERROR"`;
+/// expected client rejections (`4xx`, including `401`/`403`/`404`) record `"OK"`.
+#[must_use]
+pub fn span_status_for_http_code(status_u16: u16) -> (&'static str, Option<String>) {
+    if status_u16 >= 500 {
+        ("ERROR", Some(format!("HTTP {status_u16}")))
+    } else {
+        ("OK", None)
+    }
+}
+
+/// Maps an HTTP status code to its coarse status class (`"1xx"`..`"5xx"`).
+#[must_use]
+pub const fn http_status_class(status_u16: u16) -> &'static str {
+    match status_u16 {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=999 => "5xx",
+        _ => "other",
+    }
+}
+
+/// Maps an HTTP status code to a structured security outcome attribute.
+#[must_use]
+pub const fn security_outcome_for_status(status_u16: u16) -> &'static str {
+    if matches!(status_u16, 401 | 403) {
+        "denied"
+    } else if status_u16 >= 400 && status_u16 < 500 {
+        "client_error"
+    } else if status_u16 >= 500 {
+        "server_error"
+    } else {
+        "allowed"
+    }
+}
+
 /// Axum middleware extracting or generating W3C `traceparent` context and emitting
 /// [`OtelSpanEntry`] and [`OtelLogEntry`] audit records to `MuObserve`.
 pub async fn registry_telemetry_middleware(
@@ -311,6 +382,9 @@ pub async fn registry_telemetry_middleware(
         req.extensions_mut()
             .insert(crate::auth::TrustProxySanHeader(true));
     }
+    let auth_recorder = TelemetryAuthRecorder::default();
+    req.extensions_mut().insert(auth_recorder.clone());
+
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let start_ns = now_unix_nano();
@@ -364,7 +438,11 @@ pub async fn registry_telemetry_middleware(
     let end_ns = now_unix_nano().max(start_ns);
     let duration_ns = (end_ns - start_ns) as u64;
     let status_u16 = response.status().as_u16();
-    let is_error = status_u16 >= 400;
+    let (otel_status_code, otel_status_message) = span_status_for_http_code(status_u16);
+    let status_class = http_status_class(status_u16);
+    let security_outcome = security_outcome_for_status(status_u16);
+    let auth_rejected = matches!(status_u16, 401 | 403);
+    let auth_info = auth_recorder.snapshot();
 
     if let Ok(val) = HeaderValue::from_str(&trace_ctx.to_traceparent()) {
         response
@@ -379,7 +457,19 @@ pub async fn registry_telemetry_middleware(
         "http.method": method,
         "http.route": path,
         "http.status_code": status_u16,
+        "http.status_class": status_class,
+        "security.outcome": security_outcome,
+        "security.auth_rejected": auth_rejected,
     });
+    if let Some(ref info) = auth_info {
+        attrs["security.auth_mechanism"] = serde_json::Value::String(info.mechanism.clone());
+        if let Some(ref principal) = info.principal {
+            attrs["security.principal"] = serde_json::Value::String(principal.clone());
+        }
+        if let Some(ref reason) = info.reason {
+            attrs["security.auth_reason"] = serde_json::Value::String(reason.clone());
+        }
+    }
     if let Some(ref digest) = artifact_digest {
         attrs["artifact_digest"] = serde_json::Value::String(digest.clone());
     }
@@ -396,19 +486,41 @@ pub async fn registry_telemetry_middleware(
         start_time_unix_nano: start_ns,
         end_time_unix_nano: end_ns,
         duration_ns,
-        status_code: if is_error { "ERROR" } else { "OK" }.to_string(),
-        status_message: if is_error {
-            Some(format!("HTTP {status_u16}"))
-        } else {
-            None
-        },
+        status_code: otel_status_code.to_string(),
+        status_message: otel_status_message,
         attributes_json: attrs_json,
     };
 
     state.config.telemetry_sink.emit_spans(vec![span]).await;
 
     if let Some(action) = audit_action {
-        let (sev_num, sev_txt) = if is_error { (13, "WARN") } else { (9, "INFO") };
+        let (sev_num, sev_txt) = if status_u16 >= 500 {
+            (17, "ERROR")
+        } else if status_u16 >= 400 {
+            (13, "WARN")
+        } else {
+            (9, "INFO")
+        };
+        let mut log_attrs = serde_json::json!({
+            "audit.action": action,
+            "http.method": method,
+            "http.path": path,
+            "http.status_code": status_u16,
+            "http.status_class": status_class,
+            "security.outcome": security_outcome,
+            "security.auth_rejected": auth_rejected,
+            "duration_ns": duration_ns,
+        });
+        if let Some(ref info) = auth_info {
+            log_attrs["security.auth_mechanism"] =
+                serde_json::Value::String(info.mechanism.clone());
+            if let Some(ref principal) = info.principal {
+                log_attrs["security.principal"] = serde_json::Value::String(principal.clone());
+            }
+            if let Some(ref reason) = info.reason {
+                log_attrs["security.auth_reason"] = serde_json::Value::String(reason.clone());
+            }
+        }
         let log_entry = OtelLogEntry {
             timestamp_unix_nano: end_ns,
             trace_id: trace_ctx.trace_id_hex(),
@@ -418,14 +530,7 @@ pub async fn registry_telemetry_middleware(
             service_name: REGISTRY_SERVICE_NAME.to_string(),
             node_id,
             body: format!("MuRegist audit event: {action} ({method} {path} -> {status_u16})"),
-            attributes_json: serde_json::json!({
-                "audit.action": action,
-                "http.method": method,
-                "http.path": path,
-                "http.status_code": status_u16,
-                "duration_ns": duration_ns,
-            })
-            .to_string(),
+            attributes_json: log_attrs.to_string(),
             job_id: None,
             stage_id: None,
         };
@@ -487,5 +592,31 @@ mod tests {
             canon_specific.get(k).map(|v| (*v).to_string())
         });
         assert_eq!(sink_canon_spec.collector_addr(), Some("127.0.0.1:34319"));
+    }
+
+    #[test]
+    fn test_span_status_and_security_attributes_classify_4xx_non_error_and_5xx_error() {
+        for status in [200u16, 201, 304, 400, 401, 403, 404, 409, 413] {
+            let (code, msg) = span_status_for_http_code(status);
+            assert_eq!(code, "OK", "status {status} must not mark OTel ERROR");
+            assert_eq!(msg, None);
+        }
+        for status in [500u16, 502, 503] {
+            let (code, msg) = span_status_for_http_code(status);
+            assert_eq!(code, "ERROR", "status {status} must mark OTel ERROR");
+            assert_eq!(msg, Some(format!("HTTP {status}")));
+        }
+
+        assert_eq!(http_status_class(401), "4xx");
+        assert_eq!(http_status_class(503), "5xx");
+        assert_eq!(security_outcome_for_status(200), "allowed");
+        assert_eq!(security_outcome_for_status(401), "denied");
+        assert_eq!(security_outcome_for_status(403), "denied");
+        assert_eq!(security_outcome_for_status(404), "client_error");
+        assert_eq!(security_outcome_for_status(500), "server_error");
+        assert_eq!(
+            MuObserveRegistrySink::disabled("node-a").collector_addr(),
+            None
+        );
     }
 }

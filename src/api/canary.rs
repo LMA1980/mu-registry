@@ -1,8 +1,11 @@
-use crate::auth::AuthContext;
+use crate::auth::{
+    AuthContext, POLICY_REG_BUNDLES_WRITE, POLICY_REG_CANARIES_READ, POLICY_REG_CAS_READ,
+    POLICY_REG_TAINTS_WRITE,
+};
 use crate::config::AppConfig;
 use crate::storage::cas::{CasStore, Sha256Digest, StorageError};
 use crate::storage::catalog::{
-    validate_w3c_trace_id, CanaryBundleRecord, DuckDbCatalog, TokenScope,
+    sanitize_registry_text, validate_w3c_trace_id, CanaryBundleRecord, DuckDbCatalog, TokenScope,
 };
 use axum::{
     extract::{
@@ -298,26 +301,12 @@ async fn create_bundle_handler(
     auth: AuthContext,
     req: Request,
 ) -> Response {
-    // Requires canary:manage or publish
-    if !auth.is_authenticated() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": "unauthorized",
-                "message": "Authentication credentials required"
-            })),
-        )
-            .into_response();
-    }
-    if !auth.has_scope(TokenScope::CanaryManage) && !auth.has_scope(TokenScope::Publish) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "forbidden",
-                "message": "Requires canary:manage or publish scope"
-            })),
-        )
-            .into_response();
+    // Requires reg:bundles.write, canary:manage, or publish
+    if let Err(err) = auth.require_policy_or_scope(
+        &[POLICY_REG_BUNDLES_WRITE],
+        &[TokenScope::CanaryManage, TokenScope::Publish],
+    ) {
+        return err.into_response();
     }
 
     let content_type = req
@@ -404,28 +393,14 @@ async fn get_bundle_handler(
     Path(id): Path<String>,
     Query(query): Query<BundleDownloadQuery>,
 ) -> Response {
-    if !auth.is_authenticated() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": "unauthorized",
-                "message": "Authentication required"
-            })),
-        )
-            .into_response();
-    }
-    if !auth.has_scope(TokenScope::Read) && !auth.has_scope(TokenScope::CanaryManage) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "forbidden",
-                "message": "Requires read or canary:manage scope"
-            })),
-        )
-            .into_response();
+    if let Err(err) = auth.require_policy_or_scope(
+        &[POLICY_REG_CANARIES_READ, POLICY_REG_CAS_READ],
+        &[TokenScope::Read, TokenScope::CanaryManage],
+    ) {
+        return err.into_response();
     }
 
-    let bundle = match state.catalog.get_canary_bundle(&id) {
+    let mut bundle = match state.catalog.get_canary_bundle(&id) {
         Ok(Some(b)) => b,
         Ok(None) => {
             return (
@@ -500,7 +475,12 @@ async fn get_bundle_handler(
                     .into_response(),
             }
         }
-        _ => (StatusCode::OK, Json(bundle)).into_response(),
+        _ => {
+            let unredacted = auth.has_unredacted_read();
+            bundle.service_name = sanitize_registry_text(&bundle.service_name, unredacted);
+            bundle.status = sanitize_registry_text(&bundle.status, unredacted);
+            (StatusCode::OK, Json(bundle)).into_response()
+        }
     }
 }
 
@@ -509,7 +489,7 @@ async fn get_cas_blob_handler(
     auth: AuthContext,
     Path(digest): Path<String>,
 ) -> Response {
-    if let Err(err) = auth.require_scope(TokenScope::Read) {
+    if let Err(err) = auth.require_policy_or_scope(&[POLICY_REG_CAS_READ], &[TokenScope::Read]) {
         return err.into_response();
     }
 
@@ -568,25 +548,10 @@ async fn promote_canary_handler(
     auth: AuthContext,
     Path(digest): Path<String>,
 ) -> Response {
-    if !auth.is_authenticated() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": "unauthorized",
-                "message": "Authentication required"
-            })),
-        )
-            .into_response();
-    }
-    if !auth.has_scope(TokenScope::CanaryManage) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "forbidden",
-                "message": "Requires canary:manage scope"
-            })),
-        )
-            .into_response();
+    if let Err(err) =
+        auth.require_policy_or_scope(&[POLICY_REG_BUNDLES_WRITE], &[TokenScope::CanaryManage])
+    {
+        return err.into_response();
     }
 
     match state.catalog.is_digest_tainted(&digest) {
@@ -633,25 +598,10 @@ async fn taint_canary_handler(
     Path(digest): Path<String>,
     Json(payload): Json<Option<TaintRequest>>,
 ) -> Response {
-    if !auth.is_authenticated() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": "unauthorized",
-                "message": "Authentication required"
-            })),
-        )
-            .into_response();
-    }
-    if !auth.has_scope(TokenScope::CanaryManage) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "forbidden",
-                "message": "Requires canary:manage scope"
-            })),
-        )
-            .into_response();
+    if let Err(err) =
+        auth.require_policy_or_scope(&[POLICY_REG_TAINTS_WRITE], &[TokenScope::CanaryManage])
+    {
+        return err.into_response();
     }
 
     let p = payload.unwrap_or(TaintRequest {
@@ -712,7 +662,14 @@ async fn taint_canary_handler(
         .into_response()
 }
 
-async fn get_canary_status_handler(State(state): State<AppState>) -> Response {
+async fn get_canary_status_handler(State(state): State<AppState>, auth: AuthContext) -> Response {
+    if let Err(err) = auth.require_policy_or_scope(
+        &[POLICY_REG_CANARIES_READ],
+        &[TokenScope::Read, TokenScope::CanaryManage],
+    ) {
+        return err.into_response();
+    }
+
     let summary = match state.catalog.get_canary_status_summary() {
         Ok(s) => s,
         Err(e) => {

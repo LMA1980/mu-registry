@@ -690,7 +690,24 @@ async fn smoke_mu_registry_read_only_and_auth() {
     });
 
     let http_target = parse_target_url(&format!("http://{http_addr}")).unwrap();
-    verify_readonly_endpoints(&http_target, None, None, cfg.timeout).await;
+    // Unauthenticated readonly console/registry routes must fail closed with 401
+    for gated_path in [
+        "/api/v1/cas/status",
+        "/api/v1/canary/status",
+        "/api/v1/packages",
+        "/api/v1/registry/bundles",
+        "/api/v1/registry/taints",
+    ] {
+        let unauth_resp = http_get(&http_target, gated_path, None, None, cfg.timeout)
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_resp.status, 401,
+            "Expected fail-closed 401 on {gated_path} without credentials"
+        );
+    }
+
+    verify_readonly_endpoints(&http_target, Some(read_token), None, cfg.timeout).await;
 
     let unauth_blob = http_get(&http_target, &blob_path, None, None, cfg.timeout)
         .await

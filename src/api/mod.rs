@@ -1,9 +1,13 @@
 pub mod canary;
 
 use crate::api::canary::AppState;
+use crate::auth::{
+    AuthContext, POLICY_REG_CANARIES_READ, POLICY_REG_CAS_READ, POLICY_REG_PACKAGES_READ,
+    POLICY_REG_TAINTS_READ,
+};
 use crate::frontend::cargo::CargoSparseFrontend;
 use crate::frontend::{Maven2Frontend, NuGetV3Frontend, RegistryFrontend};
-use crate::storage::catalog::CatalogError;
+use crate::storage::catalog::{sanitize_registry_text, CatalogError};
 use crate::telemetry::registry_telemetry_middleware;
 use axum::{
     extract::{Path, Query, State},
@@ -93,12 +97,27 @@ fn no_store_headers() -> HeaderMap {
     headers
 }
 
+fn auth_rejection_no_store(err: crate::auth::AuthError) -> Response {
+    let mut resp = err.into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn list_public_packages_handler(
     State(state): State<AppState>,
+    auth: AuthContext,
     Query(query): Query<PublicPackagesQuery>,
 ) -> Response {
+    if let Err(err) = auth.require_policy(POLICY_REG_PACKAGES_READ) {
+        return auth_rejection_no_store(err);
+    }
+
     let filter_raw = query.ecosystem.as_deref();
-    let packages = match state.catalog.list_public_packages(filter_raw) {
+    let packages = match state
+        .catalog
+        .list_public_packages_with_redaction(filter_raw, auth.has_unredacted_read())
+    {
         Ok(list) => list,
         Err(CatalogError::InvalidEcosystem(bad)) => {
             return (
@@ -144,12 +163,21 @@ async fn list_public_packages_handler(
 
 async fn list_crates_paginated_handler(
     State(state): State<AppState>,
+    auth: AuthContext,
     Query(query): Query<PublicPackagesQuery>,
 ) -> Response {
+    if let Err(err) = auth.require_policy(POLICY_REG_PACKAGES_READ) {
+        return auth_rejection_no_store(err);
+    }
+
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let offset = query.offset.unwrap_or(0);
 
-    match state.catalog.list_crates_paginated(limit, offset) {
+    match state.catalog.list_crates_paginated_with_redaction(
+        limit,
+        offset,
+        auth.has_unredacted_read(),
+    ) {
         Ok(crates) => (
             StatusCode::OK,
             no_store_headers(),
@@ -173,9 +201,17 @@ async fn list_crates_paginated_handler(
 
 async fn get_crate_detail_handler(
     State(state): State<AppState>,
+    auth: AuthContext,
     Path(name): Path<String>,
 ) -> Response {
-    match state.catalog.get_crate_detail(&name) {
+    if let Err(err) = auth.require_policy(POLICY_REG_PACKAGES_READ) {
+        return auth_rejection_no_store(err);
+    }
+
+    match state
+        .catalog
+        .get_crate_detail_with_redaction(&name, auth.has_unredacted_read())
+    {
         Ok(Some(detail)) => (StatusCode::OK, no_store_headers(), Json(detail)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -195,7 +231,15 @@ async fn get_crate_detail_handler(
     }
 }
 
-async fn get_sanitized_canaries_handler(State(state): State<AppState>) -> Response {
+async fn get_sanitized_canaries_handler(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Response {
+    if let Err(err) = auth.require_policy(POLICY_REG_CANARIES_READ) {
+        return auth_rejection_no_store(err);
+    }
+    let unredacted = auth.has_unredacted_read();
+
     let summary = match state.catalog.get_canary_status_summary() {
         Ok(s) => s,
         Err(e) => {
@@ -207,7 +251,7 @@ async fn get_sanitized_canaries_handler(State(state): State<AppState>) -> Respon
                 .into_response()
         }
     };
-    let bundles = match state.catalog.list_sanitized_canary_bundles() {
+    let bundles = match state.catalog.list_canary_bundles_with_redaction(unredacted) {
         Ok(b) => b,
         Err(e) => {
             return (
@@ -218,16 +262,23 @@ async fn get_sanitized_canaries_handler(State(state): State<AppState>) -> Respon
                 .into_response()
         }
     };
-    let taints = match state.catalog.list_sanitized_tainted_digests() {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                no_store_headers(),
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response()
+    let taints = if auth.has_policy(POLICY_REG_TAINTS_READ) {
+        match state
+            .catalog
+            .list_tainted_digests_with_redaction(unredacted)
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    no_store_headers(),
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
         }
+    } else {
+        Vec::new()
     };
 
     (
@@ -242,8 +293,18 @@ async fn get_sanitized_canaries_handler(State(state): State<AppState>) -> Respon
         .into_response()
 }
 
-async fn list_registry_bundles_handler(State(state): State<AppState>) -> Response {
-    match state.catalog.list_sanitized_canary_bundles() {
+async fn list_registry_bundles_handler(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Response {
+    if let Err(err) = auth.require_policy(POLICY_REG_CANARIES_READ) {
+        return auth_rejection_no_store(err);
+    }
+
+    match state
+        .catalog
+        .list_canary_bundles_with_redaction(auth.has_unredacted_read())
+    {
         Ok(bundles) => (
             StatusCode::OK,
             no_store_headers(),
@@ -262,8 +323,18 @@ async fn list_registry_bundles_handler(State(state): State<AppState>) -> Respons
     }
 }
 
-async fn list_registry_taints_handler(State(state): State<AppState>) -> Response {
-    match state.catalog.list_sanitized_tainted_digests() {
+async fn list_registry_taints_handler(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Response {
+    if let Err(err) = auth.require_policy(POLICY_REG_TAINTS_READ) {
+        return auth_rejection_no_store(err);
+    }
+
+    match state
+        .catalog
+        .list_tainted_digests_with_redaction(auth.has_unredacted_read())
+    {
         Ok(taints) => (
             StatusCode::OK,
             no_store_headers(),
@@ -319,7 +390,11 @@ async fn registry_health_handler(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn get_cas_status_handler(State(state): State<AppState>) -> Response {
+async fn get_cas_status_handler(State(state): State<AppState>, auth: AuthContext) -> Response {
+    if let Err(err) = auth.require_policy(POLICY_REG_CAS_READ) {
+        return auth_rejection_no_store(err);
+    }
+
     match state.cas.fast_health_summary().await {
         Ok(summary) => (StatusCode::OK, no_store_headers(), Json(summary)).into_response(),
         Err(e) => (
@@ -331,7 +406,14 @@ async fn get_cas_status_handler(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn get_registry_overview_handler(State(state): State<AppState>) -> Response {
+async fn get_registry_overview_handler(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Response {
+    if let Err(err) = auth.require_any_policy(&[POLICY_REG_PACKAGES_READ, POLICY_REG_CAS_READ]) {
+        return auth_rejection_no_store(err);
+    }
+
     let cas_summary = match state.cas.fast_health_summary().await {
         Ok(s) => s,
         Err(e) => {
@@ -376,9 +458,19 @@ async fn get_registry_overview_handler(State(state): State<AppState>) -> Respons
         .into_response()
 }
 
-async fn registry_events_sse_handler(State(state): State<AppState>) -> Response {
+async fn registry_events_sse_handler(State(state): State<AppState>, auth: AuthContext) -> Response {
+    if let Err(err) = auth.require_any_policy(&[
+        POLICY_REG_PACKAGES_READ,
+        POLICY_REG_CANARIES_READ,
+        POLICY_REG_TAINTS_READ,
+        POLICY_REG_CAS_READ,
+    ]) {
+        return auth_rejection_no_store(err);
+    }
+    let unredacted = auth.has_unredacted_read();
+
     let rx = state.catalog.subscribe_events();
-    let event_stream = stream::unfold((rx, false), |(mut rx, sent_init)| async move {
+    let event_stream = stream::unfold((rx, false), move |(mut rx, sent_init)| async move {
         if !sent_init {
             let init_ev = Event::default()
                 .event("connected")
@@ -387,7 +479,10 @@ async fn registry_events_sse_handler(State(state): State<AppState>) -> Response 
         }
         loop {
             match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
-                Ok(Ok(ev)) => {
+                Ok(Ok(mut ev)) => {
+                    ev.subject = sanitize_registry_text(&ev.subject, unredacted);
+                    ev.version_or_status =
+                        sanitize_registry_text(&ev.version_or_status, unredacted);
                     let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
                     let sse_ev = Event::default().event(ev.event_type).data(payload);
                     return Some((Ok::<Event, Infallible>(sse_ev), (rx, true)));

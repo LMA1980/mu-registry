@@ -112,6 +112,20 @@ async fn test_m6_public_packages_listing_and_ecosystem_filtering() {
         )
         .unwrap();
 
+    // 0. Unauthenticated GET /api/v1/packages fails closed with 401 Unauthorized
+    let unauth_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/packages")
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+
     // 1. GET /api/v1/packages (default all ecosystems)
     let all_res = app
         .clone()
@@ -119,6 +133,7 @@ async fn test_m6_public_packages_listing_and_ecosystem_filtering() {
             Request::builder()
                 .uri("/api/v1/packages")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {publish_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -160,6 +175,7 @@ async fn test_m6_public_packages_listing_and_ecosystem_filtering() {
             Request::builder()
                 .uri("/api/v1/packages?ecosystem=cargo")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {publish_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -178,6 +194,7 @@ async fn test_m6_public_packages_listing_and_ecosystem_filtering() {
             Request::builder()
                 .uri("/api/v1/packages?ecosystem=rubygems")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {publish_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -196,6 +213,7 @@ async fn test_m6_public_packages_listing_and_ecosystem_filtering() {
             Request::builder()
                 .uri("/api/v1/registry/crates?limit=10&offset=0")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {publish_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -217,6 +235,7 @@ async fn test_m6_public_packages_listing_and_ecosystem_filtering() {
             Request::builder()
                 .uri("/api/v1/registry/crates/k3-runtime")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {publish_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -246,6 +265,7 @@ async fn test_m6_public_packages_listing_and_ecosystem_filtering() {
             Request::builder()
                 .uri("/api/v1/registry/crates/nonexistent-crate")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {publish_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -369,6 +389,7 @@ async fn test_m6_canaries_w3c_trace_id_and_hostname_ip_sanitization() {
             Request::builder()
                 .uri("/api/v1/canaries")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {canary_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -407,6 +428,7 @@ async fn test_m6_canaries_w3c_trace_id_and_hostname_ip_sanitization() {
             Request::builder()
                 .uri("/api/v1/registry/bundles")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {canary_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -424,6 +446,7 @@ async fn test_m6_canaries_w3c_trace_id_and_hostname_ip_sanitization() {
             Request::builder()
                 .uri("/api/v1/registry/taints")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {canary_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -446,6 +469,14 @@ async fn test_m6_cas_status_overview_and_sse_events() {
     let cas = Arc::new(CasStore::new(&config.root_dir));
     cas.init().await.unwrap();
     let catalog = DuckDbCatalog::in_memory().unwrap();
+    let read_token = "m6-cas-read-token";
+    catalog
+        .insert_api_token(
+            "m6-cas",
+            &hash_token_sha256(read_token),
+            &[TokenScope::Read],
+        )
+        .unwrap();
 
     let state = AppState {
         config: config.clone(),
@@ -468,6 +499,7 @@ async fn test_m6_cas_status_overview_and_sse_events() {
             Request::builder()
                 .uri("/api/v1/cas/status")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {read_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -498,6 +530,7 @@ async fn test_m6_cas_status_overview_and_sse_events() {
             Request::builder()
                 .uri("/api/v1/registry/overview")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {read_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -520,6 +553,7 @@ async fn test_m6_cas_status_overview_and_sse_events() {
             Request::builder()
                 .uri("/api/v1/registry/events")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {read_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -549,6 +583,14 @@ async fn test_m6_health_endpoint_fast_summary_and_503_on_cached_corruption() {
     let cas = Arc::new(CasStore::new(&config.root_dir));
     cas.init().await.unwrap();
     let catalog = DuckDbCatalog::in_memory().unwrap();
+    let read_token = "m6-health-cas-read-token";
+    catalog
+        .insert_api_token(
+            "m6-health-read",
+            &hash_token_sha256(read_token),
+            &[TokenScope::Read],
+        )
+        .unwrap();
 
     let state = AppState {
         config: config.clone(),
@@ -624,6 +666,7 @@ async fn test_m6_health_endpoint_fast_summary_and_503_on_cached_corruption() {
             Request::builder()
                 .uri("/api/v1/cas/status")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {read_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
