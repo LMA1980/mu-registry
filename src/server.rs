@@ -1,5 +1,5 @@
 use crate::auth::{
-    build_tls_server_config, extract_primary_cert_san, AuthError, VerifiedClientSan,
+    build_tls_server_config, extract_primary_cert_san, AuthError, PeerIp, VerifiedClientSan,
 };
 use crate::config::{parse_env_bool_first, AppConfig};
 use crate::storage::CasStore;
@@ -9,7 +9,6 @@ use hyper::service::Service as HyperService;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
-use hyper_util::service::TowerToHyperService;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -212,7 +211,8 @@ async fn serve_accepted_connection(
                     let mut router = app.clone();
                     let san = verified_san.clone();
                     async move {
-                        let req = prepare_mtls_request(req, san.as_ref());
+                        let mut req = prepare_mtls_request(req, san.as_ref());
+                        req.extensions_mut().insert(PeerIp(peer_addr.ip()));
                         let _ = std::future::poll_fn(|cx| {
                             <Router as TowerService<Request<Incoming>>>::poll_ready(&mut router, cx)
                         })
@@ -227,7 +227,17 @@ async fn serve_accepted_connection(
             }
         },
         None => {
-            let service = TowerToHyperService::new(app);
+            let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                let mut router = app.clone();
+                async move {
+                    req.extensions_mut().insert(PeerIp(peer_addr.ip()));
+                    let _ = std::future::poll_fn(|cx| {
+                        <Router as TowerService<Request<Incoming>>>::poll_ready(&mut router, cx)
+                    })
+                    .await;
+                    <Router as TowerService<Request<Incoming>>>::call(&mut router, req).await
+                }
+            });
             serve_io(tcp_stream, service, peer_addr, shutdown_rx).await;
         }
     }

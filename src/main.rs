@@ -39,13 +39,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app = build_app_router(state);
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let (scrub_shutdown_tx, scrub_shutdown_rx) = tokio::sync::watch::channel(false);
-    let scrub_handle =
-        spawn_periodic_cas_scrub(cas.clone(), DEFAULT_CAS_SCRUB_INTERVAL, scrub_shutdown_rx);
+    let scrub_handle = spawn_periodic_cas_scrub(
+        cas.clone(),
+        DEFAULT_CAS_SCRUB_INTERVAL,
+        scrub_shutdown_rx.clone(),
+    );
+    let sse_invalidation_handle = config
+        .introspection_client
+        .as_ref()
+        .map(|client| client.spawn_invalidation_listener(scrub_shutdown_rx));
 
     let serve_res = serve_with_config(listener, app, &config, shutdown_signal()).await;
     let _ = scrub_shutdown_tx.send(true);
     scrub_handle.abort();
     let _ = scrub_handle.await;
+    if let Some(handle) = sse_invalidation_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
     serve_res?;
 
     info!("mu-registry daemon stopped cleanly.");
@@ -149,9 +160,7 @@ mod tests {
 
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
-            .write_all(
-                b"GET /api/v1/cas/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut resp = String::new();

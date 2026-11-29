@@ -6,11 +6,11 @@ pub use cas::{
     Sha256Digest, StorageError,
 };
 pub use catalog::{
-    sanitize_node_alias, sanitize_public_text, validate_w3c_trace_id, ApiTokenRecord,
-    CanaryBundleRecord, CanaryStatusSummary, Catalog, CatalogError, CatalogOverviewCounts,
-    CrateDepRecord, CrateRecord, CrateVersionRecord, DuckDbCatalog, PublicCrateDetail,
-    PublicCrateVersionDetail, PublicPackageSummary, RegistrySseEvent, TaintRecord,
-    TaintedDigestRecord, TokenScope,
+    sanitize_node_alias, sanitize_public_text, sanitize_registry_text, scrub_secrets,
+    validate_w3c_trace_id, ApiTokenRecord, CanaryBundleRecord, CanaryStatusSummary, Catalog,
+    CatalogError, CatalogOverviewCounts, CrateDepRecord, CrateRecord, CrateVersionRecord,
+    DuckDbCatalog, PublicCrateDetail, PublicCrateVersionDetail, PublicPackageSummary,
+    RegistrySseEvent, TaintRecord, TaintedDigestRecord, TokenScope,
 };
 
 /// Convenience helper delegating to [`DuckDbCatalog::list_public_packages`].

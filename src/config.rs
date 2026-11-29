@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mu_auth::{resolve_secret_file, resolve_secret_value, EdgeAuthConfig};
+use tracing::warn;
+
+use crate::auth::{IntrospectionClient, IntrospectionClientConfig};
 use crate::telemetry::{MuObserveRegistrySink, RegistryTelemetrySink};
 
 /// Canonical CAS and DuckDB catalog root directory for `mu-registry`.
@@ -36,6 +40,9 @@ pub struct AppConfig {
     pub require_tls: bool,
     pub trust_proxy_san_header: bool,
     pub telemetry_sink: Arc<dyn RegistryTelemetrySink>,
+    pub edge_auth: Option<EdgeAuthConfig>,
+    pub introspection_config: Option<IntrospectionClientConfig>,
+    pub introspection_client: Option<Arc<IntrospectionClient>>,
 }
 
 /// Resolves `canonical` unless `canonical` does not exist on disk and `legacy` does.
@@ -76,7 +83,10 @@ impl Default for AppConfig {
             node_id: "node-a".to_string(),
             require_tls: false,
             trust_proxy_san_header: false,
-            telemetry_sink: Arc::new(MuObserveRegistrySink::from_env()),
+            telemetry_sink: Arc::new(MuObserveRegistrySink::disabled("node-a")),
+            edge_auth: None,
+            introspection_config: None,
+            introspection_client: None,
         }
     }
 }
@@ -123,7 +133,31 @@ pub(crate) fn parse_env_bool_first(keys: &[&str]) -> bool {
     parse_env_bool_first_with(keys, |k| std::env::var(k).ok())
 }
 
+/// Resolves a secret across `(value_var, file_var)` pairs using `lookup`, failing closed if a
+/// configured `*_FILE` path cannot be read or is empty.
+fn resolve_secret_pairs_with<F>(pairs: &[(&str, &str)], mut lookup: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for (val_var, file_var) in pairs {
+        if let Some(raw_path) = lookup(file_var) {
+            let trimmed = raw_path.trim();
+            if !trimmed.is_empty() {
+                return resolve_secret_file(trimmed);
+            }
+        }
+        if let Some(raw_val) = lookup(val_var) {
+            if !raw_val.trim().is_empty() {
+                return resolve_secret_value(&raw_val);
+            }
+        }
+    }
+    None
+}
+
 impl AppConfig {
+    /// Creates an [`AppConfig`] with telemetry isolated from live `MUOBSERVE_COLLECTOR_ADDR`
+    /// (use [`AppConfig::from_env`] for daemon startup).
     pub fn new(root_dir: impl Into<PathBuf>, base_url: impl Into<String>) -> Self {
         let root = root_dir.into();
         Self {
@@ -131,6 +165,20 @@ impl AppConfig {
             base_url: base_url.into(),
             ..Default::default()
         }
+    }
+
+    /// Explicit isolated configuration constructor for unit/integration test harnesses that
+    /// guarantees zero live `MuObserve` collector exports regardless of process environment.
+    #[must_use]
+    pub fn new_for_test(root_dir: impl Into<PathBuf>, base_url: impl Into<String>) -> Self {
+        Self::new(root_dir, base_url).with_isolated_telemetry()
+    }
+
+    /// Replaces the active telemetry sink with a disabled sink (`collector_addr = None`).
+    #[must_use]
+    pub fn with_isolated_telemetry(mut self) -> Self {
+        self.telemetry_sink = Arc::new(MuObserveRegistrySink::disabled(self.node_id.clone()));
+        self
     }
 
     /// Attaches a custom [`RegistryTelemetrySink`] for OpenTelemetry span and audit log emission.
@@ -175,6 +223,31 @@ impl AppConfig {
         self
     }
 
+    /// Configures the `mu-auth` [`EdgeAuthConfig`] used to validate `X-Proxy-Secret` + `X-Forwarded-User`.
+    #[must_use]
+    pub fn with_edge_auth(mut self, edge_auth: EdgeAuthConfig) -> Self {
+        self.edge_auth = Some(edge_auth);
+        self
+    }
+
+    /// Configures and constructs the `step-ca` mTLS [`IntrospectionClient`] from `config`.
+    pub fn with_introspection_config(
+        mut self,
+        config: IntrospectionClientConfig,
+    ) -> Result<Self, crate::auth::AuthError> {
+        let client = Arc::new(IntrospectionClient::new(config.clone())?);
+        self.introspection_config = Some(config);
+        self.introspection_client = Some(client);
+        Ok(self)
+    }
+
+    /// Attaches an already-constructed [`IntrospectionClient`] instance.
+    #[must_use]
+    pub fn with_introspection_client(mut self, client: Arc<IntrospectionClient>) -> Self {
+        self.introspection_client = Some(client);
+        self
+    }
+
     pub fn catalog_path(&self) -> PathBuf {
         self.root_dir.join("catalog.duckdb")
     }
@@ -196,7 +269,7 @@ impl AppConfig {
     }
 
     /// Resolves [`AppConfig`] from a custom environment lookup closure, preferring `MU_REGISTRY_*`
-    /// variables before falling back to legacy `MUREGIST_*` variables.
+    /// variables before falling back to `MU_AUTH_*` / legacy `MUREGIST_*` variables.
     pub fn from_env_with<F>(mut lookup: F) -> Self
     where
         F: FnMut(&str) -> Option<String>,
@@ -252,6 +325,85 @@ impl AppConfig {
             ],
             &mut lookup,
         );
+
+        let proxy_secret = resolve_secret_pairs_with(
+            &[
+                ("MU_REGISTRY_PROXY_SECRET", "MU_REGISTRY_PROXY_SECRET_FILE"),
+                ("MU_AUTH_PROXY_SECRET", "MU_AUTH_PROXY_SECRET_FILE"),
+                (
+                    "OAUTH2_PROXY_SHARED_SECRET",
+                    "OAUTH2_PROXY_SHARED_SECRET_FILE",
+                ),
+            ],
+            &mut lookup,
+        );
+        let allow_loopback = parse_env_bool_first_with(
+            &[
+                "MU_REGISTRY_TRUST_LOOPBACK_PROXY",
+                "MU_AUTH_TRUST_LOOPBACK_PROXY",
+            ],
+            &mut lookup,
+        );
+        if proxy_secret.is_some() || allow_loopback {
+            match EdgeAuthConfig::with_secret_and_loopback(proxy_secret.as_deref(), allow_loopback)
+            {
+                Ok(edge_cfg) => {
+                    cfg.edge_auth = Some(edge_cfg);
+                }
+                Err(err) => {
+                    warn!(error = %err, "Edge auth configuration failed closed");
+                }
+            }
+        }
+
+        if let Some(introspection_url) = env_var_first_with(
+            &[
+                "MU_REGISTRY_AUTH_INTROSPECTION_URL",
+                "MU_AUTH_INTROSPECTION_URL",
+                "MUREGIST_AUTH_INTROSPECTION_URL",
+            ],
+            &mut lookup,
+        ) {
+            let ca_path =
+                env_var_first_with(&["MU_REGISTRY_MTLS_CA", "MU_AUTH_MTLS_CA"], &mut lookup)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| cfg.tls_ca_path.clone());
+            let cert_path =
+                env_var_first_with(&["MU_REGISTRY_MTLS_CERT", "MU_AUTH_MTLS_CERT"], &mut lookup)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| cfg.tls_cert_path.clone());
+            let key_path =
+                env_var_first_with(&["MU_REGISTRY_MTLS_KEY", "MU_AUTH_MTLS_KEY"], &mut lookup)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| cfg.tls_key_path.clone());
+            let server_name = env_var_first_with(
+                &[
+                    "MU_REGISTRY_AUTH_INTROSPECTION_SERVER_NAME",
+                    "MU_AUTH_INTROSPECTION_SERVER_NAME",
+                ],
+                &mut lookup,
+            );
+
+            let mut icfg = IntrospectionClientConfig::from_files(
+                introspection_url,
+                ca_path,
+                cert_path,
+                key_path,
+            );
+            if let Some(sn) = server_name {
+                icfg = icfg.with_server_name(sn);
+            }
+            match IntrospectionClient::new(icfg.clone()) {
+                Ok(client) => {
+                    cfg.introspection_client = Some(Arc::new(client));
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed initializing mTLS session introspection client; edge sessions will fail closed");
+                }
+            }
+            cfg.introspection_config = Some(icfg);
+        }
+
         cfg
     }
 }
@@ -285,6 +437,8 @@ mod tests {
         {
             assert_eq!(cfg.tls_key_path, PathBuf::from(DEFAULT_REGISTRY_TLS_KEY));
         }
+        assert!(cfg.edge_auth.is_none());
+        assert!(cfg.introspection_client.is_none());
     }
 
     #[test]
@@ -293,14 +447,11 @@ mod tests {
         let canonical = tmp.path().join("mu-registry");
         let legacy = tmp.path().join("muregist");
 
-        // Neither exists -> canonical
         assert_eq!(resolve_preferred_path(&canonical, &legacy), canonical);
 
-        // Only legacy exists -> legacy
         std::fs::create_dir_all(&legacy).unwrap();
         assert_eq!(resolve_preferred_path(&canonical, &legacy), legacy);
 
-        // Both exist -> canonical wins
         std::fs::create_dir_all(&canonical).unwrap();
         assert_eq!(resolve_preferred_path(&canonical, &legacy), canonical);
     }
@@ -354,6 +505,14 @@ mod tests {
             ("MUREGIST_REQUIRE_TLS", "true"),
             ("MU_REGISTRY_TRUST_PROXY_SAN_HEADER", "false"),
             ("MUREGIST_TRUST_PROXY_SAN_HEADER", "true"),
+            ("MU_REGISTRY_PROXY_SECRET", "edge-proxy-secret"),
+            (
+                "MU_REGISTRY_AUTH_INTROSPECTION_URL",
+                "https://node-a.example.invalid:8443",
+            ),
+            ("MU_REGISTRY_MTLS_CA", "/canon/mtls-ca.crt"),
+            ("MU_REGISTRY_MTLS_CERT", "/canon/mtls-client.crt"),
+            ("MU_REGISTRY_MTLS_KEY", "/canon/mtls-client.key"),
         ]);
         let cfg_canon = AppConfig::from_env_with(|k| mixed.get(k).map(|v| (*v).to_string()));
         assert_eq!(cfg_canon.root_dir, PathBuf::from("/canon/root"));
@@ -365,5 +524,24 @@ mod tests {
         assert_eq!(cfg_canon.node_id, "node-b");
         assert!(!cfg_canon.require_tls);
         assert!(!cfg_canon.trust_proxy_san_header);
+        assert!(cfg_canon
+            .edge_auth
+            .as_ref()
+            .is_some_and(EdgeAuthConfig::has_proxy_secret));
+        let icfg = cfg_canon
+            .introspection_config
+            .as_ref()
+            .expect("introspection config parsed");
+        assert_eq!(icfg.base_url, "https://node-a.example.invalid:8443");
+    }
+
+    #[test]
+    fn test_new_for_test_isolates_telemetry_from_env() {
+        let tmp = tempdir().expect("tempdir");
+        let cfg = AppConfig::new_for_test(tmp.path(), "https://registry.example.invalid:8444");
+        assert!(cfg.edge_auth.is_none());
+        assert!(cfg.introspection_client.is_none());
+        let new_cfg = AppConfig::new(tmp.path(), "https://registry.example.invalid:8444");
+        assert!(new_cfg.edge_auth.is_none());
     }
 }

@@ -36,13 +36,28 @@ async fn test_canary_bundle_lifecycle_promote_and_taint() {
     };
     let app = build_app_router(state);
 
-    // Initial status should default to healthy
+    // Unauthenticated /api/v1/canary/status must fail closed with 401
+    let status_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/canary/status")
+                .method("GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Initial status should default to healthy when authenticated
     let status_init = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/canary/status")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {canary_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -88,6 +103,7 @@ async fn test_canary_bundle_lifecycle_promote_and_taint() {
             Request::builder()
                 .uri("/api/v1/canary/status")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {canary_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -158,6 +174,7 @@ async fn test_canary_bundle_lifecycle_promote_and_taint() {
             Request::builder()
                 .uri("/api/v1/canary/status")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {canary_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -224,6 +241,7 @@ async fn test_canary_bundle_lifecycle_promote_and_taint() {
             Request::builder()
                 .uri("/api/v1/canary/status")
                 .method("GET")
+                .header(header::AUTHORIZATION, format!("Bearer {canary_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
