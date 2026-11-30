@@ -288,19 +288,22 @@ impl AppConfig {
         {
             cfg.base_url = val;
         }
-        if let Some(val) =
-            env_var_first_with(&["MU_REGISTRY_TLS_CA", "MUREGIST_TLS_CA"], &mut lookup)
-        {
+        let tls_ca_env =
+            env_var_first_with(&["MU_REGISTRY_TLS_CA", "MUREGIST_TLS_CA"], &mut lookup);
+        let tls_cert_env =
+            env_var_first_with(&["MU_REGISTRY_TLS_CERT", "MUREGIST_TLS_CERT"], &mut lookup);
+        let tls_key_env =
+            env_var_first_with(&["MU_REGISTRY_TLS_KEY", "MUREGIST_TLS_KEY"], &mut lookup);
+        let tls_configured_via_env =
+            tls_ca_env.is_some() || tls_cert_env.is_some() || tls_key_env.is_some();
+
+        if let Some(val) = tls_ca_env {
             cfg.tls_ca_path = PathBuf::from(val);
         }
-        if let Some(val) =
-            env_var_first_with(&["MU_REGISTRY_TLS_CERT", "MUREGIST_TLS_CERT"], &mut lookup)
-        {
+        if let Some(val) = tls_cert_env {
             cfg.tls_cert_path = PathBuf::from(val);
         }
-        if let Some(val) =
-            env_var_first_with(&["MU_REGISTRY_TLS_KEY", "MUREGIST_TLS_KEY"], &mut lookup)
-        {
+        if let Some(val) = tls_key_env {
             cfg.tls_key_path = PathBuf::from(val);
         }
         if let Some(val) = env_var_first_with(
@@ -314,10 +317,12 @@ impl AppConfig {
         {
             cfg.node_id = val;
         }
-        cfg.require_tls = parse_env_bool_first_with(
+        cfg.require_tls = env_var_first_with(
             &["MU_REGISTRY_REQUIRE_TLS", "MUREGIST_REQUIRE_TLS"],
             &mut lookup,
-        );
+        )
+        .map(|v| parse_bool_flag(&v))
+        .unwrap_or(tls_configured_via_env);
         cfg.trust_proxy_san_header = parse_env_bool_first_with(
             &[
                 "MU_REGISTRY_TRUST_PROXY_SAN_HEADER",
@@ -543,5 +548,28 @@ mod tests {
         assert!(cfg.introspection_client.is_none());
         let new_cfg = AppConfig::new(tmp.path(), "https://registry.example.invalid:8444");
         assert!(new_cfg.edge_auth.is_none());
+    }
+
+    #[test]
+    fn test_require_tls_defaults_true_when_tls_paths_configured_via_env() {
+        let with_tls: HashMap<&str, &str> = HashMap::from([
+            ("MU_REGISTRY_TLS_CA", "/etc/mu-registry/tls/ca.crt"),
+            ("MU_REGISTRY_TLS_CERT", "/etc/mu-registry/tls/server.crt"),
+            ("MU_REGISTRY_TLS_KEY", "/etc/mu-registry/tls/server.key"),
+        ]);
+        let cfg = AppConfig::from_env_with(|k| with_tls.get(k).map(|v| (*v).to_string()));
+        assert!(cfg.require_tls);
+
+        let override_false: HashMap<&str, &str> = HashMap::from([
+            ("MU_REGISTRY_TLS_CA", "/etc/mu-registry/tls/ca.crt"),
+            ("MU_REGISTRY_REQUIRE_TLS", "false"),
+        ]);
+        let cfg_false =
+            AppConfig::from_env_with(|k| override_false.get(k).map(|v| (*v).to_string()));
+        assert!(!cfg_false.require_tls);
+
+        let unset: HashMap<&str, &str> = HashMap::new();
+        let cfg_unset = AppConfig::from_env_with(|k| unset.get(k).map(|v| (*v).to_string()));
+        assert!(!cfg_unset.require_tls);
     }
 }

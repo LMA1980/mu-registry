@@ -1,4 +1,5 @@
 use axum::Router;
+use mu_ci_isolation::{apply_daemon_self_sandbox, DaemonSandboxSpec};
 use mu_registry::{
     api::build_app_router,
     server::{
@@ -8,10 +9,96 @@ use mu_registry::{
     AppConfig, AppState, CasStore, DuckDbCatalog,
 };
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+fn parse_bool_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !list.contains(&candidate) {
+        list.push(candidate);
+    }
+}
+
+fn build_registry_daemon_sandbox_spec(
+    config: &AppConfig,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> DaemonSandboxSpec {
+    let enforce_landlock = ["MU_REGISTRY_ENFORCE_LANDLOCK", "MUREGIST_ENFORCE_LANDLOCK"]
+        .into_iter()
+        .find_map(|k| lookup(k).filter(|v| !v.trim().is_empty()))
+        .map(|v| parse_bool_flag(&v))
+        .unwrap_or(cfg!(target_os = "linux"));
+
+    let mut read_paths = vec![
+        PathBuf::from("/etc"),
+        PathBuf::from("/usr"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/dev"),
+        PathBuf::from("/proc"),
+        PathBuf::from("/sys"),
+        PathBuf::from("/run"),
+        config.root_dir.clone(),
+    ];
+    let catalog_path = config.catalog_path();
+    if let Some(catalog_dir) = catalog_path.parent() {
+        push_unique_path(&mut read_paths, catalog_dir.to_path_buf());
+    }
+    for tls_path in [
+        &config.tls_ca_path,
+        &config.tls_cert_path,
+        &config.tls_key_path,
+    ] {
+        if let Some(parent) = tls_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                push_unique_path(&mut read_paths, parent.to_path_buf());
+            }
+        }
+    }
+
+    let mut write_paths = vec![
+        config.root_dir.clone(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/dev"),
+    ];
+    if let Some(catalog_dir) = catalog_path.parent() {
+        push_unique_path(&mut write_paths, catalog_dir.to_path_buf());
+    }
+
+    let exec_paths = vec![
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+    ];
+
+    DaemonSandboxSpec {
+        service_name: "mu-registry".to_string(),
+        memlock_limit_kb: 65_536,
+        enforce_landlock,
+        set_no_new_privs: true,
+        require_selinux: false,
+        require_apparmor: false,
+        read_paths,
+        write_paths,
+        exec_paths,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        scope_abstract_unix: false,
+        scope_signal: false,
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -38,6 +125,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let app = build_app_router(state);
     let listener = TcpListener::bind(&config.listen_addr).await?;
+    let tls_acceptor = build_listener_tls_acceptor(&config)?;
+
+    let sandbox_spec = build_registry_daemon_sandbox_spec(&config, &|k| std::env::var(k).ok());
+    let sandbox_report = apply_daemon_self_sandbox(&sandbox_spec)?;
+    info!(report = ?sandbox_report, "Applied mu-registry startup self-sandbox");
+
     let (scrub_shutdown_tx, scrub_shutdown_rx) = tokio::sync::watch::channel(false);
     let scrub_handle = spawn_periodic_cas_scrub(
         cas.clone(),
@@ -49,7 +142,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .as_ref()
         .map(|client| client.spawn_invalidation_listener(scrub_shutdown_rx));
 
-    let serve_res = serve_with_config(listener, app, &config, shutdown_signal()).await;
+    let serve_res =
+        serve_router_with_listener(listener, app, tls_acceptor, shutdown_signal()).await;
     let _ = scrub_shutdown_tx.send(true);
     scrub_handle.abort();
     let _ = scrub_handle.await;
@@ -65,6 +159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 /// Serves `app` over `listener` using mTLS when TLS artifacts exist, or plain TCP fallback
 /// when absent and `MU_REGISTRY_REQUIRE_TLS` is not enabled.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn serve_with_config<F>(
     listener: TcpListener,
     app: Router,
@@ -169,5 +264,28 @@ mod tests {
 
         let _ = tx.send(());
         server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_build_registry_daemon_sandbox_spec_covers_catalog_and_tls() {
+        let cfg = AppConfig::new("/var/lib/mu-registry", "https://registry.example:8444")
+            .with_tls_paths(
+                "/etc/mu-registry/tls/ca.crt",
+                "/etc/mu-registry/tls/server.crt",
+                "/etc/mu-registry/tls/server.key",
+            );
+        let spec = build_registry_daemon_sandbox_spec(&cfg, &|k| {
+            (k == "MU_REGISTRY_ENFORCE_LANDLOCK").then(|| "false".to_string())
+        });
+        assert_eq!(spec.service_name, "mu-registry");
+        assert!(!spec.enforce_landlock);
+        assert!(spec.set_no_new_privs);
+        assert_eq!(spec.memlock_limit_kb, 65_536);
+        assert!(spec
+            .write_paths
+            .contains(&PathBuf::from("/var/lib/mu-registry")));
+        assert!(spec
+            .read_paths
+            .contains(&PathBuf::from("/etc/mu-registry/tls")));
     }
 }
