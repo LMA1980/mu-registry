@@ -14,6 +14,7 @@ bundled-duckdb = ["duckdb/bundled"]
 duckdb = { version = "=1.2.2", default-features = false }
 mu-auth = { git = "https://github.com/LMA1980/mu-auth.git", rev = "d496e3a2679950ee3346c12080f3997d972a32fa", default-features = false, features = ["std", "github-oauth"] }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
+mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "198a89b8583163f38868a6081499355ee86708cd" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util", "process", "signal", "net"] }
 axum = { version = "0.8", features = ["multipart"] }
